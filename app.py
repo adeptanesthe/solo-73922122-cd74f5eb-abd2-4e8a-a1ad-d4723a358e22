@@ -111,10 +111,27 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS ix_events_block ON events(block_no, id);
         CREATE INDEX IF NOT EXISTS ix_events_state ON events(state);
+        -- Supports the per-block "block-end state" lookup used by the
+        -- O(registered-blocks) confirmation walk.
+        CREATE INDEX IF NOT EXISTS ix_events_block_kind_id
+            ON events(block_no, kind, id);
 
         CREATE TABLE IF NOT EXISTS settings (
             key   TEXT PRIMARY KEY,
             value INTEGER NOT NULL
+        );
+
+        -- Singleton checkpoint: the holder/lease-active state at the current
+        -- confirmed height.  Confirmation only advances forward and frozen
+        -- blocks never receive new events, so the checkpoint lets a confirm
+        -- start from the previous boundary instead of replaying the whole
+        -- event ledger.  Rebuilt once by migration on older databases.
+        CREATE TABLE IF NOT EXISTS settlement_checkpoint (
+            id           INTEGER PRIMARY KEY CHECK (id = 1),
+            height       INTEGER NOT NULL,
+            holder       TEXT NOT NULL,
+            lease_active INTEGER NOT NULL CHECK (lease_active IN (0, 1)),
+            updated_at   TEXT NOT NULL
         );
 
         -- Confirmed rent, stored as half-open interval [first_block, last_block]
@@ -179,6 +196,9 @@ def bootstrap(db_path: str | None = None) -> None:
     with closing(connect(db_path)) as conn:
         init_db(conn)
         seed_demo(conn)
+        # Additive migration: make sure the settled-state checkpoint exists,
+        # rebuilding it from an existing volume's frozen ledger if needed.
+        ensure_checkpoint(conn)
 
 
 # --------------------------------------------------------------------------
@@ -202,6 +222,41 @@ def confirmed_height(conn) -> int:
         "SELECT value FROM settings WHERE key = 'confirmed_height'"
     ).fetchone()
     return row["value"] if row else 0
+
+
+def get_checkpoint(conn):
+    """Singleton settled-state checkpoint at the confirmed height, or None."""
+    return conn.execute(
+        "SELECT height, holder, lease_active FROM settlement_checkpoint"
+        " WHERE id = 1"
+    ).fetchone()
+
+
+def ensure_checkpoint(conn) -> dict:
+    """Return the settled-state checkpoint, creating/rebuilding it once.
+
+    Fresh databases are seeded at height 0 with the initial holder.  A
+    SQLite volume created by an older version (or carrying confirmed data
+    from a previous run) may predate ``settlement_checkpoint``; in that case
+    rebuild the checkpoint by replaying the frozen ledger up to the current
+    height.  This migration runs at most once per database.
+    """
+    row = get_checkpoint(conn)
+    if row is not None:
+        return {
+            "height": row["height"],
+            "holder": row["holder"],
+            "lease_active": bool(row["lease_active"]),
+        }
+    conf = confirmed_height(conn)
+    holder, active = state_at(conn, conf)
+    conn.execute(
+        "INSERT INTO settlement_checkpoint"
+        " (id, height, holder, lease_active, updated_at)"
+        " VALUES (1, ?, ?, ?, datetime('now'))",
+        (conf, holder, 1 if active else 0),
+    )
+    return {"height": conf, "holder": holder, "lease_active": active}
 
 
 def all_events(conn) -> list:
@@ -304,95 +359,240 @@ def unclaimed_segments(conn, holder: str):
 # --------------------------------------------------------------------------
 # Confirmation and rent materialisation
 # --------------------------------------------------------------------------
+# One row per DISTINCT registered block inside the confirmation window.  The
+# block-end state is all rent settlement needs:
+#   * the last transfer of the block (MAX(id) among transfers) sets the
+#     block-end holder, because transfers overwrite the holder and intake
+#     records same-block transfers in entry order;
+#   * any termination in the block switches the lease off (monotonic).
+# The correlated lookups are backed by ix_events_block_kind_id /
+# ix_events_block, so beyond index positioning the confirm reads exactly
+# one ledger row per registered block, independent of how many transfers
+# that block contains.
+WINDOW_BLOCKS_SQL = """
+SELECT b.block_no AS block_no,
+       lt.new_holder AS last_transfer_holder,
+       (SELECT COUNT(*) FROM events t
+         WHERE t.block_no = b.block_no AND t.kind = 'terminate')
+           AS terminate_count
+FROM (
+    SELECT DISTINCT block_no FROM events
+    WHERE block_no > ? AND block_no <= ?
+) AS b
+LEFT JOIN events lt
+       ON lt.id = (
+           SELECT MAX(e.id) FROM events e
+           WHERE e.block_no = b.block_no AND e.kind = 'transfer'
+       )
+ORDER BY b.block_no
+"""
 
-def _emit(conn, holder, active, start, stop, lease):
-    """Store rent for the interval [start, stop] if it earns rent."""
-    if holder is None or not active:
-        return
-    end = lease_end_block(lease)
-    if start > end or start > stop:
-        return
-    last = min(stop, end)
-    conn.execute(
-        "INSERT OR IGNORE INTO rent_segments"
-        "(holder, first_block, last_block, per_block, lease_id)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (holder, start, last, lease["rent_per_block"], lease["id"]),
-    )
 
+def _segment_tuple(holder, active, start, stop, lease):
+    """Return the segment tuple for the half-open-ish interval [start, stop].
 
-def _materialise(conn, from_block: int, to_block: int) -> int:
-    """Create rent segments for confirmed blocks ``from_block .. to_block``.
-
-    Walks only the events in the window (plus the state before it), so the
-    number of insertions is bounded by the number of transfer/termination
-    rows, not by the block span.  Pending events are included on purpose: a
-    change registered before confirmation within the range counts for the
-    rent settled by this confirmation.
+    Returns ``None`` when the interval earns no rent (no holder, lease
+    stopped, or outside the lease term).  Blocks are inclusive on both ends.
     """
-    if to_block < from_block:
-        return 0
-    lease = _lease(conn)
-    item = _item(conn)
+    if holder is None or not active:
+        return None
+    end = lease_end_block(lease)
+    if start > stop or start > end:
+        return None
+    last = min(stop, end)
+    if start > last:
+        return None
+    return (holder, start, last, lease["rent_per_block"], lease["id"])
 
-    # State just before the window.
-    holder = item["initial_holder"]
-    active = True
-    for ev in all_events(conn):
-        if ev["block_no"] >= from_block:
-            break
-        holder, active = apply_event(holder, active, ev)
 
-    window = [
-        ev for ev in all_events(conn)
-        if from_block <= ev["block_no"] <= to_block
-    ]
+def _window_block_rows(conn, old_height: int, new_height: int) -> list:
+    return conn.execute(
+        WINDOW_BLOCKS_SQL, (old_height, new_height)
+    ).fetchall()
 
-    created = 0
-    cursor = from_block
-    i = 0
-    while i < len(window):
-        block = window[i]["block_no"]
-        before = conn.total_changes
-        _emit(conn, holder, active, cursor, block - 1, lease)
-        created += conn.total_changes - before
-        while i < len(window) and window[i]["block_no"] == block:
-            holder, active = apply_event(holder, active, window[i])
-            i += 1
+
+def _plan_segments(rows, holder, active, old_height: int, new_height: int, lease):
+    """Walk the per-block rows and plan rent segments.
+
+    Mirrors the original event-ordered interval cut, but consumes only the
+    block-end state of each registered block.  Returns
+    ``(segments, block_count, end_holder, end_active)``.
+    """
+    segments = []
+    cursor = old_height + 1
+    for row in rows:
+        block = row["block_no"]
+        # Blocks [cursor, block-1] carry the state at the end of the previous
+        # registered block (the checkpoint state for the first window block).
+        seg = _segment_tuple(holder, active, cursor, block - 1, lease)
+        if seg is not None:
+            segments.append(seg)
+        # Apply this block's end state: the last transfer in entry order wins;
+        # a termination in the block stops the lease from this block on.
+        if row["last_transfer_holder"]:
+            holder = row["last_transfer_holder"]
+        if row["terminate_count"]:
+            active = False
         cursor = block
-    before = conn.total_changes
-    _emit(conn, holder, active, cursor, to_block, lease)
-    created += conn.total_changes - before
-    return created
+    seg = _segment_tuple(holder, active, cursor, new_height, lease)
+    if seg is not None:
+        segments.append(seg)
+    return segments, len(rows), holder, active
+
+
+def _settle_window(conn, old_height: int, new_height: int,
+                   holder: str, active: bool, lease) -> tuple:
+    """Materialise segments for ``(old_height, new_height]``.
+
+    The read/write volume of this settlement pass is bounded by the number
+    of distinct registered blocks in the window (plus the planned segment
+    rows), never by the number of transfer rows inside those blocks.
+    """
+    rows = _window_block_rows(conn, old_height, new_height)
+    segments, block_count, end_holder, end_active = _plan_segments(
+        rows, holder, active, old_height, new_height, lease
+    )
+    created = 0
+    for seg in segments:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO rent_segments"
+            "(holder, first_block, last_block, per_block, lease_id)"
+            " VALUES (?, ?, ?, ?, ?)",
+            seg,
+        )
+        created += max(cur.rowcount, 0)
+    return created, block_count, end_holder, end_active
+
+
+def _window_counts(conn, old_height: int, new_height: int) -> dict:
+    row = conn.execute(
+        "SELECT COUNT(*) AS n,"
+        " COALESCE(SUM(CASE WHEN kind = 'transfer' THEN 1 ELSE 0 END), 0) AS transfers,"
+        " COALESCE(SUM(CASE WHEN kind = 'terminate' THEN 1 ELSE 0 END), 0) AS terminates"
+        " FROM events"
+        " WHERE state = 'pending' AND block_no > ? AND block_no <= ?",
+        (old_height, new_height),
+    ).fetchone()
+    return {
+        "events": row["n"],
+        "transfers": row["transfers"],
+        "terminates": row["terminates"],
+    }
+
+
+def preview_confirmation(conn, new_height: int) -> dict:
+    """Read-only dry run of ``advance_confirmation`` for the web preview."""
+    if isinstance(new_height, bool) or not isinstance(new_height, int):
+        raise ValueError("height must be an integer")
+    old = confirmed_height(conn)
+    if new_height < old:
+        raise ValueError(
+            f"confirmed height cannot decrease ({old} -> {new_height})"
+        )
+    preview = {
+        "ok": True,
+        "old_height": old,
+        "height": new_height,
+        "advanced": new_height > old,
+        "blocks_confirmed": 0,
+        "events_confirmed": 0,
+        "transfers": 0,
+        "terminates": 0,
+        "segments_created": 0,
+        "refunds_created": 0,
+        "refund_total": 0,
+        "end_holder": None,
+        "lease_active": True,
+    }
+    if new_height == old:
+        return preview
+
+    lease = _lease(conn)
+    cp = ensure_checkpoint(conn)
+    rows = _window_block_rows(conn, old, new_height)
+    segments, block_count, end_holder, end_active = _plan_segments(
+        rows, cp["holder"], cp["lease_active"], old, new_height, lease
+    )
+    counts = _window_counts(conn, old, new_height)
+    end = lease_end_block(lease)
+    refund_total = 0
+    refund_count = 0
+    for ev in conn.execute(
+        "SELECT block_no FROM events WHERE kind = 'terminate'"
+        " AND block_no > ? AND block_no <= ?",
+        (old, new_height),
+    ).fetchall():
+        refund_count += 1
+        refund_total += max(0, end - ev["block_no"] + 1) * lease["rent_per_block"]
+
+    preview.update({
+        "blocks_confirmed": block_count,
+        "events_confirmed": counts["events"],
+        "transfers": counts["transfers"],
+        "terminates": counts["terminates"],
+        "segments_created": len(segments),
+        "refunds_created": refund_count,
+        "refund_total": refund_total,
+        "end_holder": end_holder,
+        "lease_active": end_active,
+    })
+    return preview
 
 
 def advance_confirmation(conn, new_height: int) -> dict:
-    old = confirmed_height(conn)
-    if not isinstance(new_height, int):
+    """Advance the confirmed height and settle the new range atomically.
+
+    Every mutation (rent segments, refunds, per-registration confirmation
+    flags, height and checkpoint) happens in one immediate transaction;
+    any failure rolls the whole confirmation back so height, rent and
+    refunds stay exactly as before.
+    """
+    if isinstance(new_height, bool) or not isinstance(new_height, int):
         raise ValueError("height must be an integer")
+    old = confirmed_height(conn)
     if new_height < old:
         raise ValueError(
             f"confirmed height cannot decrease ({old} -> {new_height})"
         )
     if new_height == old:
-        return {"confirmed_height": old, "segments_created": 0,
-                "events_confirmed": 0, "refunds_created": 0}
+        return {"confirmed_height": old, "advanced": False,
+                "segments_created": 0, "events_confirmed": 0,
+                "refunds_created": 0, "blocks_confirmed": 0}
 
     with tx(conn):
-        events_confirmed = conn.execute(
-            "SELECT COUNT(*) AS n FROM events"
-            " WHERE state = 'pending' AND block_no <= ?",
-            (new_height,),
-        ).fetchone()["n"]
-        created = _materialise(conn, old + 1, new_height)
-
-        # A confirmed early termination refunds the unexpired prepaid blocks.
         lease = _lease(conn)
         end = lease_end_block(lease)
+
+        # State at the previous confirmed boundary.  That boundary is frozen
+        # and all events at/below it are confirmed, so the checkpoint is
+        # authoritative and the confirm never replays the whole ledger.
+        cp = get_checkpoint(conn)
+        if cp is None or cp["height"] != old:
+            # Defensive rebuild (bootstrap normally creates the checkpoint).
+            cp_holder, cp_active = state_at(conn, old)
+            conn.execute(
+                "INSERT OR REPLACE INTO settlement_checkpoint"
+                " (id, height, holder, lease_active, updated_at)"
+                " VALUES (1, ?, ?, ?, datetime('now'))",
+                (old, cp_holder, 1 if cp_active else 0),
+            )
+            holder, active = cp_holder, cp_active
+        else:
+            holder, active = cp["holder"], bool(cp["lease_active"])
+
+        # Rent settlement over the registered blocks of this window only.
+        segments_created, blocks_confirmed, end_holder, end_active = (
+            _settle_window(conn, old, new_height, holder, active, lease)
+        )
+
+        # A confirmed early termination refunds the unexpired prepaid blocks.
+        # Terminations belong to exactly one confirmation window; INSERT OR
+        # IGNORE keeps the refund idempotent.
         refunds_created = 0
         for ev in conn.execute(
-            "SELECT * FROM events WHERE kind = 'terminate' AND block_no <= ?",
-            (new_height,),
+            "SELECT * FROM events WHERE kind = 'terminate'"
+            " AND block_no > ? AND block_no <= ?",
+            (old, new_height),
         ).fetchall():
             b = ev["block_no"]
             amount = max(0, end - b + 1) * lease["rent_per_block"]
@@ -402,22 +602,35 @@ def advance_confirmation(conn, new_height: int) -> dict:
                 " VALUES (?, ?, ?, ?, datetime('now'))",
                 (lease["id"], b, ev["tenant"], amount),
             )
-            refunds_created += cur.rowcount
+            refunds_created += max(cur.rowcount, 0)
 
-        conn.execute(
+        # Mark every registration in the window confirmed (each transfer row
+        # keeps its own status for the audit view).  The rowcount is the
+        # actual number of registrations confirmed by this call.
+        cur = conn.execute(
             "UPDATE events SET state = 'confirmed'"
-            " WHERE state = 'pending' AND block_no <= ?",
-            (new_height,),
+            " WHERE state = 'pending' AND block_no > ? AND block_no <= ?",
+            (old, new_height),
         )
+        events_confirmed = max(cur.rowcount, 0)
+
         conn.execute(
             "UPDATE settings SET value = ? WHERE key = 'confirmed_height'",
             (new_height,),
         )
+        conn.execute(
+            "UPDATE settlement_checkpoint"
+            " SET height = ?, holder = ?, lease_active = ?,"
+            "     updated_at = datetime('now') WHERE id = 1",
+            (new_height, end_holder, 1 if end_active else 0),
+        )
 
     return {
         "confirmed_height": new_height,
-        "segments_created": created,
+        "advanced": True,
+        "segments_created": segments_created,
         "events_confirmed": events_confirmed,
+        "blocks_confirmed": blocks_confirmed,
         "refunds_created": refunds_created,
     }
 
@@ -452,12 +665,22 @@ def _intake_checks(conn, block_no: int) -> None:
         )
 
 
+def _check_block_int(block_no) -> int:
+    if isinstance(block_no, bool) or not isinstance(block_no, int):
+        raise ValueError("block must be an integer")
+    return block_no
+
+
 def record_transfer(conn, block_no: int, new_holder: str) -> None:
-    _intake_checks(conn, block_no)
+    block_no = _check_block_int(block_no)
     new_holder = (new_holder or "").strip()
     if not new_holder:
         raise ValueError("new_holder required")
+    # Checks run inside the immediate write transaction so that a concurrent
+    # confirmation cannot advance the freeze boundary between the check and
+    # the insert.
     with tx(conn):
+        _intake_checks(conn, block_no)
         conn.execute(
             "INSERT INTO events(block_no, kind, new_holder, tenant, state,"
             " created_seq) VALUES (?, 'transfer', ?, NULL, ?, ?)",
@@ -466,23 +689,26 @@ def record_transfer(conn, block_no: int, new_holder: str) -> None:
 
 
 def record_terminate(conn, block_no: int, tenant: str) -> dict:
-    _intake_checks(conn, block_no)
-    lease = _lease(conn)
-    if (tenant or "").strip() != lease["tenant"]:
-        raise ValueError("only the lease tenant may terminate the lease")
-    if block_no > lease_end_block(lease):
-        raise ValueError("lease has already expired at that block")
-    if conn.execute(
-        "SELECT COUNT(*) AS n FROM events WHERE kind = 'terminate'"
-    ).fetchone()["n"]:
-        raise ValueError("lease already terminated")
+    block_no = _check_block_int(block_no)
+    tenant = (tenant or "").strip()
     with tx(conn):
+        _intake_checks(conn, block_no)
+        lease = _lease(conn)
+        if tenant != lease["tenant"]:
+            raise ValueError("only the lease tenant may terminate the lease")
+        if block_no > lease_end_block(lease):
+            raise ValueError("lease has already expired at that block")
+        if conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE kind = 'terminate'"
+        ).fetchone()["n"]:
+            raise ValueError("lease already terminated")
         conn.execute(
             "INSERT INTO events(block_no, kind, new_holder, tenant, state,"
             " created_seq) VALUES (?, 'terminate', NULL, ?, ?, ?)",
-            (block_no, tenant.strip(), PENDING, _next_seq(conn)),
+            (block_no, tenant, PENDING, _next_seq(conn)),
         )
-    remaining = max(0, lease_end_block(lease) - block_no + 1)
+        end = lease_end_block(lease)
+        remaining = max(0, end - block_no + 1)
     return {
         "block_no": block_no,
         "refund_blocks": remaining,
@@ -610,6 +836,11 @@ def create_app(db_path: str | None = None) -> Flask:
         projected_refund = None
         if term is not None:
             projected_refund = max(0, end - term["block_no"] + 1) * lease["rent_per_block"]
+        pending_summary = conn.execute(
+            "SELECT COUNT(*) AS n,"
+            " COUNT(DISTINCT block_no) AS blocks"
+            " FROM events WHERE state = 'pending'"
+        ).fetchone()
         return {
             "item": _item(conn),
             "lease": lease,
@@ -624,6 +855,8 @@ def create_app(db_path: str | None = None) -> Flask:
             "live_status": lease_status(conn, latest),
             "events": all_events(conn),
             "pending": pending_events(conn),
+            "pending_count": pending_summary["n"],
+            "pending_block_count": pending_summary["blocks"],
             "claims": conn.execute(
                 "SELECT * FROM claims ORDER BY id DESC"
             ).fetchall(),
@@ -638,14 +871,11 @@ def create_app(db_path: str | None = None) -> Flask:
             "query_block": None,
         }
 
-    def flash_redirect(endpoint: str, **values):
-        return redirect(url_for(endpoint, **values))
-
     # ---- HTML pages -----------------------------------------------------
 
     @app.get("/")
     def index():
-        st = dashboard()
+        st = dashboard(message=request.args.get("message") or None)
         if "block" in request.args:
             raw = request.args.get("block", "").strip()
             try:
@@ -660,30 +890,50 @@ def create_app(db_path: str | None = None) -> Flask:
         conn = db()
         try:
             b = int(request.form.get("block_no", ""))
-            record_transfer(conn, b, request.form.get("new_holder", ""))
+            holder = request.form.get("new_holder", "")
+            record_transfer(conn, b, holder)
         except ValueError as e:
             return render_template("index.html", **{**dashboard(), "error": str(e)}), 400
-        return flash_redirect("index")
+        return redirect(url_for(
+            "index",
+            message=f"过户已登记：块 {b} → {holder.strip()}（待确认；同块多次过户按登记顺序认账）。",
+        ))
 
     @app.post("/terminate")
     def terminate_form():
         conn = db()
         try:
             b = int(request.form.get("block_no", ""))
-            record_terminate(conn, b, request.form.get("tenant", ""))
+            tenant = request.form.get("tenant", "")
+            res = record_terminate(conn, b, tenant)
         except ValueError as e:
             return render_template("index.html", **{**dashboard(), "error": str(e)}), 400
-        return flash_redirect("index")
+        return redirect(url_for(
+            "index",
+            message=f"退租已登记：自块 {b} 起停租，确认后退回余款 {res['refund']}"
+                   f"（{res['refund_blocks']} 块 × {_lease(conn)['rent_per_block']}）。",
+        ))
 
     @app.post("/confirm")
     def confirm_form():
         conn = db()
         try:
             h = int(request.form.get("height", ""))
-            advance_confirmation(conn, h)
+            res = advance_confirmation(conn, h)
         except ValueError as e:
             return render_template("index.html", **{**dashboard(), "error": str(e)}), 400
-        return flash_redirect("index")
+        if not res.get("advanced"):
+            msg = f"确认高度已在块 {res['confirmed_height']}，本次没有新的范围；重复提交不会重复入账。"
+        elif res["events_confirmed"] == 0:
+            msg = (f"确认高度已推进到块 {res['confirmed_height']}：区间内没有待确认登记，"
+                   "租金与退款无变化。")
+        else:
+            msg = (
+                f"推进确认到块 {res['confirmed_height']}：本次实际确认登记 "
+                f"{res['events_confirmed']} 笔（涉及 {res['blocks_confirmed']} 个有登记的块），"
+                f"新增租金段 {res['segments_created']} 段，退款入账 {res['refunds_created']} 笔。"
+            )
+        return redirect(url_for("index", message=msg))
 
     @app.get("/rent")
     def rent_page():
@@ -792,6 +1042,16 @@ def create_app(db_path: str | None = None) -> Flask:
         except (KeyError, TypeError, ValueError) as e:
             return jsonify({"ok": False, "error": str(e)}), 400
         return jsonify({"ok": True, **res})
+
+    @app.get("/api/confirm/preview")
+    def api_confirm_preview():
+        raw = request.args.get("height", "").strip()
+        try:
+            height = int(raw)
+            preview = preview_confirmation(db(), height)
+        except (TypeError, ValueError) as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        return jsonify(preview)
 
     @app.post("/api/confirm")
     def api_confirm():

@@ -6,6 +6,10 @@ services:
       - "8000:8000"
     environment:
       - NPCG_DB=/data/npcg.db
+    # Named volume persists the SQLite ledger across `up/down` and image
+    # rebuilds; startup is idempotent and applies additive migrations, so an
+    # existing npcg-data volume (including one written by the baseline image)
+    # is reused directly.
     volumes:
       - npcg-data:/data
     restart: unless-stopped

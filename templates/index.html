@@ -56,16 +56,24 @@
 
   <div class="card">
     <h2>推进确认 / 提前退租</h2>
-    <form class="inline" method="post" action="{{ url_for('confirm_form') }}">
-      <input name="height" type="number" min="0" placeholder="确认到块高" required style="width:150px">
+    <p class="hint" style="margin-top:0">
+      当前有 <b class="addr">{{ pending_count }}</b> 笔未确认登记，
+      分布在 <b class="addr">{{ pending_block_count }}</b> 个块；
+      确认只推进高度，范围内登记按入账顺序认账，确认后块即冻结。
+    </p>
+    <form class="inline" method="post" action="{{ url_for('confirm_form') }}" id="confirm-form">
+      <input name="height" type="number" min="0" placeholder="确认到块高" required style="width:150px" id="confirm-height">
       <button type="submit">推进确认高度</button>
+      <button class="ghost" type="button" id="confirm-preview-btn">预览本次确认</button>
     </form>
+    <div id="confirm-preview" class="preview-box" hidden></div>
     <form class="inline" method="post" action="{{ url_for('terminate_form') }}" style="margin-top:10px">
       <input name="block_no" type="number" min="1" placeholder="退租块高" required style="width:130px">
       <input name="tenant" placeholder="租客地址" value="{{ lease.tenant }}" required style="flex:1;min-width:150px">
       <button class="ghost" type="submit">提前退租</button>
     </form>
-    <p class="hint">确认范围内的未确认登记会一并计入本次租金；已确认块不再接收变动。</p>
+    <p class="hint">确认范围内的未确认登记会一并计入本次租金；同块多笔过户只由<b>块末持有人</b>收租，
+      但每笔过户都在下方账本按原编号逐笔可查；已确认块不再接收变动。</p>
   </div>
 
 </div>
@@ -84,9 +92,32 @@
       <span>租客可用</span>
         {% if q.usable %}<b><span class="pill good">可用</span></b>
         {% else %}<b><span class="pill bad">不可用（{{ q.status }}）</span></b>{% endif %}
-      <span>该块租金</span><b>{{ q.rent }} 基础单位</b>
+      <span>该块租金</span><b>{{ q.rent }} 基础单位（归块末持有人）</b>
       <span>登记状态</span><b>{{ "已确认（冻结）" if q.confirmed else "未确认（可变动）" }}</b>
     </div>
+    <div class="scroll" style="margin-top:12px;max-height:220px">
+      <table>
+        <thead><tr>
+          <th>原编号</th><th>类型</th><th>对象</th><th>入账序</th><th>确认状态</th>
+        </tr></thead>
+        <tbody>
+        {% for e in q.events %}
+          <tr>
+            <td class="muted">#{{ e.id }}</td>
+            <td>{{ "过户" if e.kind == 'transfer' else "提前退租" }}</td>
+            <td class="addr">{{ e.new_holder if e.kind == 'transfer' else e.tenant }}</td>
+            <td class="muted">{{ e.created_seq }}</td>
+            <td>{% if e.state == 'confirmed' %}<span class="pill good">已确认</span>
+                {% else %}<span class="pill warn">未确认</span>{% endif %}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="muted">该块尚无登记</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="hint">同一块内多笔过户按入账（编号）顺序认账；结算只取最后一笔生效后的块末持有人，
+      但逐笔记录全部保留在账本中。</p>
   {% endif %}
 </div>
 
@@ -95,12 +126,13 @@
   <div class="scroll">
     <table>
       <thead><tr>
-        <th>#</th><th>块</th><th>类型</th><th>对象</th><th>状态</th>
+        <th>原编号</th><th>入账序</th><th>块</th><th>类型</th><th>对象</th><th>确认状态</th>
       </tr></thead>
       <tbody>
       {% for e in events %}
         <tr>
-          <td class="muted">{{ e.id }}</td>
+          <td class="muted">#{{ e.id }}</td>
+          <td class="muted">{{ e.created_seq }}</td>
           <td>{{ e.block_no }}</td>
           <td>{{ "过户" if e.kind == 'transfer' else "提前退租" }}</td>
           <td class="addr">{{ e.new_holder if e.kind == 'transfer' else e.tenant }}</td>
@@ -108,10 +140,12 @@
               {% else %}<span class="pill warn">未确认</span>{% endif %}</td>
         </tr>
       {% else %}
-        <tr><td colspan="5" class="muted">尚无变动</td></tr>
+        <tr><td colspan="6" class="muted">尚无变动</td></tr>
       {% endfor %}
       </tbody>
     </table>
+    <p class="hint">账本按原编号（event id）与块高、入账顺序排列；同块多笔过户逐笔保留，
+      租金结算只取块末（同块最后一笔生效后）持有人。</p>
   </div>
 </div>
 
@@ -141,4 +175,63 @@
   {% endif %}
 </div>
 
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function () {
+  var btn = document.getElementById('confirm-preview-btn');
+  var box = document.getElementById('confirm-preview');
+  var heightInput = document.getElementById('confirm-height');
+  if (!btn || !box || !heightInput) return;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+  }
+
+  btn.addEventListener('click', function () {
+    var h = heightInput.value.trim();
+    if (!h) { box.hidden = false; box.className = 'preview-box err'; box.textContent = '请先填写确认到的块高。'; return; }
+    box.hidden = false;
+    box.className = 'preview-box';
+    box.textContent = '正在预览块 ' + h + ' 的确认影响…';
+    fetch('{{ url_for("api_confirm_preview") }}?height=' + encodeURIComponent(h),
+          { headers: { 'Accept': 'application/json' } })
+      .then(function (r) { return r.json().then(function (d) { return { status: r.status, data: d }; }); })
+      .then(function (r) {
+        var d = r.data;
+        if (r.status !== 200 || !d.ok) {
+          box.className = 'preview-box err';
+          box.innerHTML = '✗ ' + esc(d.error || '预览失败');
+          return;
+        }
+        if (!d.advanced) {
+          box.className = 'preview-box';
+          box.innerHTML = '确认高度已是块 <b>' + esc(d.height) + '</b>，本次没有新范围；重复提交不会重复入账。';
+          return;
+        }
+        var html = '<div class="pv-title">预览：块 ' + esc(d.old_height) + ' → ' + esc(d.height) + '</div>'
+          + '<div class="pv-grid">'
+          + '<span>本次确认登记</span><b>' + d.events_confirmed + ' 笔</b>'
+          + '<span>其中有登记的块</span><b>' + d.blocks_confirmed + ' 个</b>'
+          + '<span>过户 / 退租</span><b>' + d.transfers + ' / ' + d.terminates + '</b>'
+          + '<span>新增租金段</span><b>' + d.segments_created + ' 段</b>'
+          + '<span>退款入账</span><b>' + d.refunds_created + ' 笔 / ' + d.refund_total + ' 单位</b>'
+          + '<span>确认后块末持有人</span><b class="addr">' + esc(d.end_holder || '—') + '</b>'
+          + '<span>确认后租约</span><b>' + (d.lease_active ? '继续有效' : '已退租停用') + '</b>'
+          + '</div>'
+          + '<div class="pv-note">预览为只读试算，不写账；点“推进确认高度”后才正式入账，'
+          + '接口会返回本次实际确认的登记数。</div>';
+        box.className = 'preview-box ok';
+        box.innerHTML = html;
+      })
+      .catch(function (e) {
+        box.className = 'preview-box err';
+        box.textContent = '✗ 预览请求失败：' + e;
+      });
+  });
+})();
+</script>
 {% endblock %}

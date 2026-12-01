@@ -55,6 +55,14 @@
   .hint { color:var(--dim); font-size:12px; margin-top:10px; }
   .addr { color:var(--accent); }
   .rule { color:var(--dim); font-size:12px; }
+  .preview-box { margin-top:12px; border:1px solid var(--line); border-radius:8px;
+                 padding:10px 12px; background:var(--panel2); font-size:13px; }
+  .preview-box.ok { border-color:#2f5a49; background:#14251d; }
+  .preview-box.err { border-color:#5a2f2f; background:#2a1616; color:#f0b7b7; }
+  .pv-title { font-weight:700; margin-bottom:8px; color:var(--ink); }
+  .pv-grid { display:grid; grid-template-columns:auto 1fr; gap:3px 16px; }
+  .pv-grid span { color:var(--dim); }
+  .pv-note { color:var(--dim); font-size:12px; margin-top:8px; }
   @media (max-width: 780px) { .grid { grid-template-columns:1fr; } }
 </style>
 </head>
@@ -70,5 +78,6 @@
 <div class="wrap">
   {% block body %}{% endblock %}
 </div>
+{% block scripts %}{% endblock %}
 </body>
 </html>
